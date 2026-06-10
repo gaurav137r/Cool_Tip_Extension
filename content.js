@@ -7,6 +7,9 @@ let selectionTimer = null;
 let buttonDismissTimer = null;
 let pendingSelection = null;
 let shownSelectionSignature = "";
+let isPopupPinned = false;
+let nextRequestId = 1;
+const dismissedRequestIds = new Set();
 
 document.addEventListener("mouseup", scheduleExplainButton);
 document.addEventListener("pointerup", scheduleExplainButton);
@@ -67,6 +70,10 @@ document.addEventListener("mousedown", (event) => {
   }
 
   removeExplainButton();
+
+  if (!isPopupPinned) {
+    removePopup();
+  }
 });
 
 chrome.runtime.onMessage.addListener((message) => {
@@ -74,14 +81,23 @@ chrome.runtime.onMessage.addListener((message) => {
     return;
   }
 
-  removeExplainButton();
-
-  if (message.error) {
-    showPopup("Could not explain selection", message.error);
+  if (message.requestId && dismissedRequestIds.has(message.requestId)) {
+    dismissedRequestIds.delete(message.requestId);
     return;
   }
 
-  showPopup("Explanation", message.text || "No explanation returned.");
+  removeExplainButton();
+
+  if (message.error) {
+    showPopup("Could not explain selection", message.error, {
+      requestId: message.requestId
+    });
+    return;
+  }
+
+  showPopup("Explanation", message.text || "No explanation returned.", {
+    requestId: message.requestId
+  });
 });
 
 function showExplainButton(selection) {
@@ -97,20 +113,23 @@ function showExplainButton(selection) {
 
   Object.assign(button.style, {
     position: "absolute",
-    left: `${clamp(selection.x, window.scrollX + 8, window.scrollX + window.innerWidth - 40)}px`,
+    left: `${clamp(selection.x, window.scrollX + 8, window.scrollX + window.innerWidth - 34)}px`,
     top: `${selection.y}px`,
     zIndex: "2147483647",
-    width: "30px",
-    height: "30px",
+    width: "26px",
+    height: "26px",
     padding: "0",
-    border: "1px solid #1d4ed8",
+    border: "1px solid rgba(37, 99, 235, 0.28)",
     borderRadius: "999px",
-    background: "#2563eb",
-    color: "#ffffff",
-    font: "700 16px/1 system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif",
-    boxShadow: "0 6px 18px rgba(0, 0, 0, 0.18)",
+    background: "linear-gradient(180deg, #eff6ff, #dbeafe)",
+    color: "#1d4ed8",
+    font: "700 15px/1 Georgia, ui-serif, serif",
+    boxShadow: "0 8px 22px rgba(15, 23, 42, 0.18)",
     cursor: "pointer",
-    textAlign: "center"
+    textAlign: "center",
+    opacity: "0",
+    transform: "scale(0.92)",
+    transition: "opacity 160ms ease, transform 160ms ease"
   });
 
   button.addEventListener("click", (event) => {
@@ -119,26 +138,82 @@ function showExplainButton(selection) {
 
     clearTimeout(buttonDismissTimer);
     removeExplainButton();
-    showPopup("Explanation", "Explaining...", { loading: true });
+
+    const requestId = `cooltip-${Date.now()}-${nextRequestId++}`;
+    showPopup("Explanation", "Explaining...", {
+      loading: true,
+      requestId
+    });
 
     chrome.runtime.sendMessage({
       type: "COOLTIP_EXPLAIN_SELECTION",
+      requestId,
       text: selection.text
     });
   });
 
   (document.body || document.documentElement).appendChild(button);
+  requestAnimationFrame(() => {
+    button.style.opacity = "1";
+    button.style.transform = "scale(1)";
+  });
 
   buttonDismissTimer = setTimeout(() => {
     if (document.getElementById(BUTTON_ID) === button) {
-      removeExplainButton();
+      dismissExplainButton(button);
       pendingSelection = null;
     }
   }, BUTTON_DISMISS_MS);
 }
 
 function showPopup(title, text, options = {}) {
-  removePopup();
+  const popup = getOrCreatePopup(title);
+  const entries = popup.querySelector("[data-cooltip-entries]");
+  const existingEntry = options.requestId
+    ? entries.querySelector(`[data-request-id="${escapeAttributeValue(options.requestId)}"]`)
+    : null;
+
+  if (!isPopupPinned && !existingEntry) {
+    entries.replaceChildren();
+  }
+
+  const entry = existingEntry || createPopupEntry(options.requestId);
+  entry.replaceChildren();
+
+  const entryTitle = document.createElement("strong");
+  entryTitle.textContent = title;
+  Object.assign(entryTitle.style, {
+    display: "block",
+    marginBottom: "6px",
+    color: "#f8fafc"
+  });
+
+  const body = document.createElement("div");
+  body.className = "cooltip-popup-body";
+  body.style.overflowWrap = "anywhere";
+
+  if (options.loading) {
+    body.append(createLoadingIndicator(text));
+  } else {
+    renderMarkdown(body, text);
+  }
+
+  entry.append(entryTitle, body);
+
+  if (!existingEntry) {
+    entries.appendChild(entry);
+  }
+
+  entries.scrollTop = entries.scrollHeight;
+}
+
+function getOrCreatePopup(title) {
+  const existing = document.getElementById(POPUP_ID);
+
+  if (existing) {
+    existing.setAttribute("aria-label", title);
+    return existing;
+  }
 
   const popup = document.createElement("section");
   popup.id = POPUP_ID;
@@ -151,60 +226,124 @@ function showPopup(title, text, options = {}) {
     alignItems: "center",
     justifyContent: "space-between",
     gap: "12px",
-    marginBottom: "10px"
+    marginBottom: "12px",
+    paddingBottom: "10px",
+    borderBottom: "1px solid rgba(148, 163, 184, 0.22)"
   });
 
   const heading = document.createElement("strong");
-  heading.textContent = title;
-
-  const closeButton = document.createElement("button");
-  closeButton.type = "button";
-  closeButton.textContent = "x";
-  closeButton.setAttribute("aria-label", "Close explanation");
-  Object.assign(closeButton.style, {
-    border: "0",
-    background: "transparent",
-    color: "#111827",
-    cursor: "pointer",
-    font: "700 18px/1 system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif",
-    padding: "2px 4px"
+  heading.textContent = "CoolTip";
+  Object.assign(heading.style, {
+    color: "#f8fafc",
+    fontSize: "14px"
   });
 
-  const body = document.createElement("div");
-  body.className = "cooltip-popup-body";
-  Object.assign(body.style, {
-    overflowWrap: "anywhere"
+  const controls = document.createElement("div");
+  Object.assign(controls.style, {
+    display: "flex",
+    alignItems: "center",
+    gap: "6px"
   });
 
-  if (options.loading) {
-    body.append(createLoadingIndicator(text));
-  } else {
-    renderMarkdown(body, text);
-  }
+  const pinButton = createPopupIconButton("Pin explanation popup", "Pin");
+  pinButton.dataset.cooltipPin = "true";
+  updatePinButton(pinButton);
+  pinButton.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    isPopupPinned = !isPopupPinned;
+    updatePinButton(pinButton);
+  });
 
-  header.append(heading, closeButton);
-  popup.append(header, body);
+  const closeButton = createPopupIconButton("Close explanation", "x");
+  closeButton.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    isPopupPinned = false;
+    removePopup();
+  });
+
+  const entries = document.createElement("div");
+  entries.dataset.cooltipEntries = "true";
+  entries.className = "cooltip-hidden-scrollbar";
+  Object.assign(entries.style, {
+    maxHeight: "min(560px, calc(100vh - 116px))",
+    overflow: "auto",
+    paddingRight: "2px"
+  });
+
+  controls.append(pinButton, closeButton);
+  header.append(heading, controls);
+  popup.append(header, entries);
 
   Object.assign(popup.style, {
     position: "fixed",
     top: "20px",
     right: "20px",
-    width: "min(420px, calc(100vw - 40px))",
-    maxHeight: "min(520px, calc(100vh - 40px))",
-    overflow: "auto",
+    width: "min(460px, calc(100vw - 40px))",
+    maxHeight: "min(660px, calc(100vh - 40px))",
+    overflow: "hidden",
     boxSizing: "border-box",
-    background: "#ffffff",
-    color: "#111827",
-    border: "1px solid #d1d5db",
+    background: "#111827",
+    color: "#e5e7eb",
+    border: "1px solid rgba(148, 163, 184, 0.28)",
     padding: "14px",
     zIndex: "2147483647",
-    borderRadius: "8px",
-    boxShadow: "0 18px 45px rgba(0, 0, 0, 0.22)",
+    borderRadius: "10px",
+    boxShadow: "0 22px 55px rgba(0, 0, 0, 0.42)",
     font: "14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
   });
 
-  closeButton.addEventListener("click", removePopup);
+  ensurePopupStyles();
   (document.body || document.documentElement).appendChild(popup);
+  return popup;
+}
+
+function createPopupEntry(requestId) {
+  const entry = document.createElement("article");
+
+  if (requestId) {
+    entry.dataset.requestId = requestId;
+  }
+
+  Object.assign(entry.style, {
+    background: "#1f2937",
+    border: "1px solid rgba(148, 163, 184, 0.18)",
+    borderRadius: "8px",
+    padding: "12px",
+    marginBottom: "10px"
+  });
+
+  return entry;
+}
+
+function createPopupIconButton(label, text) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = text;
+  button.setAttribute("aria-label", label);
+  button.title = label;
+  Object.assign(button.style, {
+    width: "28px",
+    height: "28px",
+    border: "1px solid rgba(148, 163, 184, 0.24)",
+    borderRadius: "6px",
+    background: "#243244",
+    color: "#e5e7eb",
+    cursor: "pointer",
+    font: "700 13px/1 system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif",
+    padding: "0"
+  });
+  return button;
+}
+
+function updatePinButton(button) {
+  button.textContent = isPopupPinned ? "Pinned" : "Pin";
+  button.setAttribute("aria-pressed", String(isPopupPinned));
+  button.style.width = isPopupPinned ? "58px" : "34px";
+  button.style.background = isPopupPinned ? "#1d4ed8" : "#243244";
+  button.style.borderColor = isPopupPinned ? "#60a5fa" : "rgba(148, 163, 184, 0.24)";
+  button.style.color = isPopupPinned ? "#ffffff" : "#e5e7eb";
 }
 
 function createLoadingIndicator(text) {
@@ -213,7 +352,7 @@ function createLoadingIndicator(text) {
     display: "flex",
     alignItems: "center",
     gap: "10px",
-    color: "#374151"
+    color: "#cbd5e1"
   });
 
   const spinner = document.createElement("span");
@@ -403,13 +542,15 @@ function appendText(parent, text) {
 function styleMarkdown(container) {
   container.querySelectorAll("p").forEach((node) => {
     node.style.margin = "0 0 10px";
+    node.style.color = "#e5e7eb";
   });
 
   container.querySelectorAll("h3, h4, h5").forEach((node) => {
     Object.assign(node.style, {
       margin: "12px 0 6px",
       fontSize: node.tagName === "H3" ? "16px" : "14px",
-      lineHeight: "1.25"
+      lineHeight: "1.25",
+      color: "#f8fafc"
     });
   });
 
@@ -422,6 +563,7 @@ function styleMarkdown(container) {
 
   container.querySelectorAll("li").forEach((node) => {
     node.style.margin = "0 0 4px";
+    node.style.color = "#e5e7eb";
   });
 
   container.querySelectorAll("pre").forEach((node) => {
@@ -430,14 +572,16 @@ function styleMarkdown(container) {
       padding: "10px",
       overflow: "auto",
       borderRadius: "6px",
-      background: "#f3f4f6"
+      background: "#0f172a",
+      border: "1px solid rgba(148, 163, 184, 0.18)"
     });
   });
 
   container.querySelectorAll("code").forEach((node) => {
     Object.assign(node.style, {
       font: "12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-      background: node.parentElement?.tagName === "PRE" ? "transparent" : "#f3f4f6",
+      background: node.parentElement?.tagName === "PRE" ? "transparent" : "#111827",
+      color: "#bfdbfe",
       padding: node.parentElement?.tagName === "PRE" ? "0" : "1px 4px",
       borderRadius: "4px"
     });
@@ -445,10 +589,31 @@ function styleMarkdown(container) {
 
   container.querySelectorAll("a").forEach((node) => {
     Object.assign(node.style, {
-      color: "#1d4ed8",
+      color: "#93c5fd",
       textDecoration: "underline"
     });
   });
+}
+
+function ensurePopupStyles() {
+  if (document.getElementById("cooltip-popup-style")) {
+    return;
+  }
+
+  const style = document.createElement("style");
+  style.id = "cooltip-popup-style";
+  style.textContent = `
+    .cooltip-hidden-scrollbar {
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+
+    .cooltip-hidden-scrollbar::-webkit-scrollbar {
+      width: 0;
+      height: 0;
+    }
+  `;
+  (document.head || document.documentElement).appendChild(style);
 }
 
 function ensureSpinStyles() {
@@ -488,5 +653,30 @@ function removeExplainButton() {
 }
 
 function removePopup() {
+  document
+    .getElementById(POPUP_ID)
+    ?.querySelectorAll("[data-request-id]")
+    .forEach((entry) => {
+      if (entry.dataset.requestId) {
+        dismissedRequestIds.add(entry.dataset.requestId);
+      }
+    });
+
+  isPopupPinned = false;
   document.getElementById(POPUP_ID)?.remove();
+}
+
+function dismissExplainButton(button) {
+  clearTimeout(buttonDismissTimer);
+  button.style.opacity = "0";
+  button.style.transform = "scale(0.92)";
+  setTimeout(() => {
+    if (document.getElementById(BUTTON_ID) === button) {
+      button.remove();
+    }
+  }, 180);
+}
+
+function escapeAttributeValue(value) {
+  return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
